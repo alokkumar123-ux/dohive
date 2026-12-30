@@ -1,0 +1,242 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function hasActiveAdminRecord(phone) {
+      let record = /databases/$(database)/documents/admins/$(phone);
+      return exists(record) && get(record).data.get('isActive', true) != false;
+    }
+
+    function phoneInAdminConfig(data, e164, digits) {
+      let phones = data.get('phones', data.get('numbers', data.get('adminNumbers', [])));
+      return (phones is list && phones.hasAny([e164, digits]))
+        || (phones is string && (phones == e164 || phones == digits));
+    }
+
+    function isDohiveAdmin() {
+      let phone = request.auth.token.get('phone_number', '');
+      let digits = phone.replace('^[+]91', '');
+      let config = /databases/$(database)/documents/config/admins;
+      return phone.matches('[+]91[0-9]{10}')
+        && (hasActiveAdminRecord(phone)
+          || hasActiveAdminRecord(digits)
+          || (exists(config) && phoneInAdminConfig(get(config).data, phone, digits)));
+    }
+
+    function ownsMarketplaceListing(job) {
+      return job.postedByUserId == request.auth.uid
+        && job.get('isGovt', false) == false
+        && job.get('isAdminPosted', false) == false;
+    }
+
+    function canWriteMarketplaceListing(job) {
+      return ownsMarketplaceListing(job)
+        || (job.postedByUserId == 'admin'
+          && job.get('isGovt', false) == true
+          && job.get('isAdminPosted', false) == true
+          && isDohiveAdmin());
+    }
+
+    match /jobs/{jobId} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null
+        && canWriteMarketplaceListing(request.resource.data)
+        && request.resource.data.get('visibility', 'active') == 'active';
+      allow update: if request.auth != null
+        && canWriteMarketplaceListing(resource.data)
+        && canWriteMarketplaceListing(request.resource.data)
+        && request.resource.data.get('visibility', 'active') == resource.data.get('visibility', 'active')
+        && !exists(workAssignmentPath(jobId));
+      allow delete: if request.auth != null
+        && (ownsMarketplaceListing(resource.data) || isDohiveAdmin())
+        && !exists(workAssignmentPath(jobId));
+    }
+
+    match /users/{uid} {
+      function ownsProfile() {
+        return request.auth.uid == uid;
+      }
+
+      function ownerCanUpdateReviewFields() {
+        let old = resource.data;
+        let next = request.resource.data;
+        return next.get('kycReviewedAtMs', null) == old.get('kycReviewedAtMs', null)
+          && ((next.get('kycStatus', 'not_submitted') == old.get('kycStatus', 'not_submitted')
+            && next.get('kycNote', '') == old.get('kycNote', ''))
+          || (next.kycStatus == 'pending'
+            && (next.get('kycNote', '') == '' || next.get('kycNote', '') == old.get('kycNote', ''))));
+      }
+
+      function isKycDecision() {
+        let next = request.resource.data;
+        return next.diff(resource.data).affectedKeys().hasOnly(['kycStatus', 'kycNote', 'kycReviewedAtMs'])
+          && (next.kycStatus == 'verified'
+            || (next.kycStatus == 'rejected'
+              && next.get('kycNote', '') is string
+              && next.get('kycNote', '').size() > 0
+              && next.get('kycNote', '').size() <= 240));
+      }
+
+      allow get: if request.auth != null && (ownsProfile() || isDohiveAdmin());
+      allow list: if request.auth != null && isDohiveAdmin();
+      allow create: if request.auth != null && ownsProfile()
+        && request.resource.data.get('kycStatus', 'not_submitted') in ['not_submitted', 'pending']
+        && request.resource.data.get('kycNote', '') == ''
+        && !request.resource.data.keys().hasAny(['kycReviewedAtMs']);
+      allow update: if request.auth != null
+        && ((ownsProfile() && ownerCanUpdateReviewFields()) || (isDohiveAdmin() && isKycDecision()));
+    }
+
+    match /admins/{id} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null && isDohiveAdmin();
+    }
+
+    match /config/{id}/{remainder=**} {
+      allow read, write: if id != 'admins';
+    }
+
+    match /config/admins {
+      allow get: if request.auth != null;
+      allow write: if request.auth != null && isDohiveAdmin();
+    }
+
+    // Preserve existing access outside the deployed marketplace and alert paths.
+    match /{collection}/{document=**} {
+      allow read, write: if !(collection in [
+        'jobs', 'users', 'admins', 'config', 'workInterests', 'workAssignments',
+        'govtAlertPreferences', 'govtJobNotices', 'govtAlertDevices'
+      ]);
+    }
+
+    function workSignedIn() {
+      return request.auth != null;
+    }
+
+    function workJobPath(jobId) {
+      return /databases/$(database)/documents/jobs/$(jobId);
+    }
+
+    function workAssignmentPath(jobId) {
+      return /databases/$(database)/documents/workAssignments/$(jobId);
+    }
+
+    function workSelectionPath(jobId) {
+      return /databases/$(database)/documents/workAssignments/$(jobId)/selection/worker;
+    }
+
+    function workInterestPath(interestId) {
+      return /databases/$(database)/documents/workInterests/$(interestId);
+    }
+
+    function isWorkListing(job) {
+      return job.get('isGovt', false) == false
+        && job.get('isAdminPosted', false) == false
+        && job.companyCategory.matches('Work Posted( • .*)?');
+    }
+
+    function isWorkPoster(jobId) {
+      let job = get(workJobPath(jobId)).data;
+      return workSignedIn()
+        && isWorkListing(job)
+        && job.postedByUserId == request.auth.uid;
+    }
+
+    match /workInterests/{interestId} {
+      function isParticipant() {
+        return request.auth.uid == resource.data.workerId
+          || request.auth.uid == resource.data.posterId;
+      }
+
+      function isInterestSubmission() {
+        let interest = request.resource.data;
+        let job = getAfter(workJobPath(interest.jobId)).data;
+        return interest.keys().hasOnly([
+            'jobId', 'jobTitle', 'posterId', 'workerId', 'workerName',
+            'selected', 'createdAt'
+          ])
+          && interest.jobId is string
+          && interest.posterId == job.postedByUserId
+          && interest.workerId == request.auth.uid
+          && interest.workerId != interest.posterId
+          && interestId == interest.jobId + '__' + interest.workerId
+          && interest.jobTitle == job.title
+          && interest.workerName is string
+          && interest.workerName.size() > 0
+          && interest.workerName.size() <= 120
+          && interest.selected == false
+          && interest.createdAt == request.time
+          && isWorkListing(job)
+          && job.get('visibility', 'active') == 'active'
+          && !existsAfter(workAssignmentPath(interest.jobId));
+      }
+
+      allow get: if workSignedIn() && (resource == null || isParticipant());
+      allow list: if workSignedIn() && isParticipant();
+      allow create: if workSignedIn() && isInterestSubmission();
+      allow update: if workSignedIn()
+        && request.auth.uid == resource.data.posterId
+        && resource.data.selected == false
+        && request.resource.data.selected == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['selected'])
+        && !exists(workAssignmentPath(resource.data.jobId))
+        && getAfter(workAssignmentPath(resource.data.jobId)).data.status == 'assigned'
+        && getAfter(workSelectionPath(resource.data.jobId)).data.interestId == interestId;
+    }
+
+    match /workAssignments/{jobId} {
+      // Assignment documents contain only the listing status. The worker's
+      // identity stays in the participant-only interest and selection records.
+      allow read: if workSignedIn();
+      allow create: if isWorkPoster(jobId)
+        && getAfter(workJobPath(jobId)).data.get('visibility', 'active') == 'active'
+        && request.resource.data.keys().hasOnly(['status'])
+        && request.resource.data.status == 'assigned'
+        && !exists(workSelectionPath(jobId))
+        && existsAfter(workSelectionPath(jobId));
+      allow update: if isWorkPoster(jobId)
+        && request.resource.data.keys().hasOnly(['status'])
+        && resource.data.status == 'assigned'
+        && request.resource.data.status == 'completed';
+
+      match /selection/worker {
+        function selectedInterestMatches() {
+          let interestId = request.resource.data.interestId;
+          let interest = getAfter(workInterestPath(interestId)).data;
+          return interest.jobId == jobId
+            && interest.posterId == request.auth.uid
+            && interest.selected == true;
+        }
+
+        allow create: if isWorkPoster(jobId)
+          && request.resource.data.keys().hasOnly(['interestId'])
+          && request.resource.data.interestId is string
+          && !exists(workAssignmentPath(jobId))
+          && getAfter(workAssignmentPath(jobId)).data.status == 'assigned'
+          && selectedInterestMatches();
+      }
+    }
+
+    function govtAlertPreference() {
+      return get(/databases/$(database)/documents/govtAlertPreferences/$(request.auth.uid)).data;
+    }
+
+    function canReadGovtNotice() {
+      let preference = govtAlertPreference();
+      return preference.enabled == true
+        && preference.enabledSince is timestamp
+        && resource.data.publishedAt >= preference.enabledSince;
+    }
+
+    match /govtAlertPreferences/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+    }
+
+    match /govtJobNotices/{jobId} {
+      allow get: if request.auth != null && canReadGovtNotice();
+      allow list: if request.auth != null && request.query.limit <= 30 && canReadGovtNotice();
+    }
+
+    // Device tokens, delivery claims, and all writes use the Admin SDK only.
+  }
+}

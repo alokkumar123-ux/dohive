@@ -1,0 +1,27 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Merge these helpers and matches into the active rules.
+    function govtAlertPreference() {
+      return get(/databases/$(database)/documents/govtAlertPreferences/$(request.auth.uid)).data;
+    }
+
+    function canReadGovtNotice() {
+      let preference = govtAlertPreference();
+      return preference.enabled == true
+        && preference.enabledSince is timestamp
+        && resource.data.publishedAt >= preference.enabledSince;
+    }
+
+    match /govtAlertPreferences/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+    }
+
+    match /govtJobNotices/{jobId} {
+      allow get: if request.auth != null && canReadGovtNotice();
+      allow list: if request.auth != null && request.query.limit <= 30 && canReadGovtNotice();
+    }
+
+    // Device tokens, delivery claims, and all writes use the Admin SDK only.
+  }
+}

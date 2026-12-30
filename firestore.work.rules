@@ -1,0 +1,111 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Merge these helpers and match blocks into the project's existing rules.
+    function workSignedIn() {
+      return request.auth != null;
+    }
+
+    function workJobPath(jobId) {
+      return /databases/$(database)/documents/jobs/$(jobId);
+    }
+
+    function workAssignmentPath(jobId) {
+      return /databases/$(database)/documents/workAssignments/$(jobId);
+    }
+
+    function workSelectionPath(jobId) {
+      return /databases/$(database)/documents/workAssignments/$(jobId)/selection/worker;
+    }
+
+    function workInterestPath(interestId) {
+      return /databases/$(database)/documents/workInterests/$(interestId);
+    }
+
+    function isWorkListing(job) {
+      return job.get('isGovt', false) == false
+        && job.get('isAdminPosted', false) == false
+        && job.companyCategory.matches('Work Posted( • .*)?');
+    }
+
+    function isWorkPoster(jobId) {
+      let job = get(workJobPath(jobId)).data;
+      return workSignedIn()
+        && isWorkListing(job)
+        && job.postedByUserId == request.auth.uid;
+    }
+
+    match /workInterests/{interestId} {
+      function isParticipant() {
+        return request.auth.uid == resource.data.workerId
+          || request.auth.uid == resource.data.posterId;
+      }
+
+      function isInterestSubmission() {
+        let interest = request.resource.data;
+        let job = getAfter(workJobPath(interest.jobId)).data;
+        return interest.keys().hasOnly([
+            'jobId', 'jobTitle', 'posterId', 'workerId', 'workerName',
+            'selected', 'createdAt'
+          ])
+          && interest.jobId is string
+          && interest.posterId == job.postedByUserId
+          && interest.workerId == request.auth.uid
+          && interest.workerId != interest.posterId
+          && interestId == interest.jobId + '__' + interest.workerId
+          && interest.jobTitle == job.title
+          && interest.workerName is string
+          && interest.workerName.size() > 0
+          && interest.workerName.size() <= 120
+          && interest.selected == false
+          && interest.createdAt == request.time
+          && isWorkListing(job)
+          && !existsAfter(workAssignmentPath(interest.jobId));
+      }
+
+      allow get: if workSignedIn() && (resource == null || isParticipant());
+      allow list: if workSignedIn() && isParticipant();
+      allow create: if workSignedIn() && isInterestSubmission();
+      allow update: if workSignedIn()
+        && request.auth.uid == resource.data.posterId
+        && resource.data.selected == false
+        && request.resource.data.selected == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['selected'])
+        && !exists(workAssignmentPath(resource.data.jobId))
+        && getAfter(workAssignmentPath(resource.data.jobId)).data.status == 'assigned'
+        && getAfter(workSelectionPath(resource.data.jobId)).data.interestId == interestId;
+    }
+
+    match /workAssignments/{jobId} {
+      // Assignment documents contain only the listing status. The worker's
+      // identity stays in the participant-only interest and selection records.
+      allow read: if workSignedIn();
+      allow create: if isWorkPoster(jobId)
+        && request.resource.data.keys().hasOnly(['status'])
+        && request.resource.data.status == 'assigned'
+        && !exists(workSelectionPath(jobId))
+        && existsAfter(workSelectionPath(jobId));
+      allow update: if isWorkPoster(jobId)
+        && request.resource.data.keys().hasOnly(['status'])
+        && resource.data.status == 'assigned'
+        && request.resource.data.status == 'completed';
+
+      match /selection/worker {
+        function selectedInterestMatches() {
+          let interestId = request.resource.data.interestId;
+          let interest = getAfter(workInterestPath(interestId)).data;
+          return interest.jobId == jobId
+            && interest.posterId == request.auth.uid
+            && interest.selected == true;
+        }
+
+        allow create: if isWorkPoster(jobId)
+          && request.resource.data.keys().hasOnly(['interestId'])
+          && request.resource.data.interestId is string
+          && !exists(workAssignmentPath(jobId))
+          && getAfter(workAssignmentPath(jobId)).data.status == 'assigned'
+          && selectedInterestMatches();
+      }
+    }
+  }
+}

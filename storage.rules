@@ -1,0 +1,23 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /kyc_aadhaar/{uid}/{fileName} {
+      function ownsFolder() {
+        return request.auth != null && request.auth.uid == uid;
+      }
+
+      allow get: if ownsFolder();
+      allow create: if ownsFolder()
+        && resource == null
+        && fileName.matches('aadhaar_[0-9]+[.](jpg|png|webp|gif)')
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
